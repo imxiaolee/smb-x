@@ -1,4 +1,4 @@
-import { child, type Entry, type Location } from './core';
+import { child, parent, type Entry, type Location } from './core';
 
 export interface DropTarget {
     location: Location;
@@ -37,7 +37,9 @@ export function handleNativeDrop<T extends DropTarget>(event: NativeDrop, scale:
         return;
     }
     const sources = [...new Set(event.paths || [])].filter(path => path.length > 0).map(path => ({ connection: null, path }));
-    if (sources.length) handlers.transfer(sources, destination);
+    if (!sources.length) return;
+    handlers.transfer(sources, destination);
+    return target;
 }
 
 export function edgeScroll(y: number, top: number, bottom: number) {
@@ -46,4 +48,30 @@ export function edgeScroll(y: number, top: number, bottom: number) {
     const edge = Math.min(y - top, bottom - y);
     if (edge >= band) return 0;
     return (y - top < bottom - y ? -1 : 1) * Math.ceil(16 * (1 - edge / band));
+}
+
+// A drive or share root has no parent that the pane can navigate to.
+export function dragParent(location: Location) {
+    const up = parent(location);
+    const key = (path: string) => path.replace(/\\/g, '/').replace(/\/+$/, '');
+    return key(location.path) === key(up.path) ? null : up;
+}
+
+// A toolbar button or return row can survive a directory change. Rearm it
+// only after the pointer leaves, even if it moves within the same control.
+export class DragHover {
+    private key = '';
+    private since = 0;
+    private fired = false;
+
+    ready(key: string, now: number) {
+        if (key !== this.key) {
+            this.key = key;
+            this.since = now;
+            this.fired = false;
+        }
+        if (!key || this.fired || now - this.since < 700) return false;
+        this.fired = true;
+        return true;
+    }
 }

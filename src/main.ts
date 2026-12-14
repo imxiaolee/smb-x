@@ -5,7 +5,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { listen } from '@tauri-apps/api/event';
 import { createElement, Folder, File, Server as ServerIcon, HardDrive, ArrowLeft, ArrowRight, ArrowUp, RefreshCw, Plus, Star, X, MoreHorizontal, ArrowRightLeft, CircleCheck, Check, CircleAlert, LoaderCircle, Copy, Trash2, Pencil, FolderPlus, Download, Link, Settings2, Search } from 'lucide';
 import { type Location, type Entry, type Settings, type Server, type Task, affectedBy, conflictActions, conflictDecision, child, parent, sortEntries, filterEntries, initialMatch, type, bytes, virtualRange, address, parseAddress, terminal, favoritesFor, resizeColumns, ROW_HEIGHT } from './core';
-import { edgeScroll, dropDestination, handleNativeDrop, nativeDropScale } from './drag-drop';
+import { DragHover, dragParent, edgeScroll, dropDestination, handleNativeDrop, nativeDropScale } from './drag-drop';
 const icons = { Folder, File, ServerIcon, HardDrive, ArrowLeft, ArrowRight, ArrowUp, RefreshCw, Plus, Star, X, MoreHorizontal, ArrowRightLeft, CircleCheck, Check, CircleAlert, LoaderCircle, Copy, Trash2, Pencil, FolderPlus, Download, Link, Settings2, Search };
 type Icon = keyof typeof icons;
 function icon(name: Icon) { const el = createElement(icons[name]); el.setAttribute('aria-hidden', 'true'); return el; }
@@ -437,6 +437,9 @@ class Pane {
     sourceFavorites = el('div', 'source-favorites');
     editSource = button(tr("编辑当前连接"), 'Settings2', () => this.editCurrentServer(), 'edit-source');
     favoriteButton = button(tr("收藏当前目录"), 'Star', () => void this.favorite(), 'favorite-current');
+    upButton = button(tr("上级目录"), 'ArrowUp', () => void this.navigate(parent(this.location)));
+    returnRow = button(tr("返回上一级"), 'ArrowUp', undefined, 'drag-return text-button');
+    crumbLocations = new WeakMap<HTMLElement, Location>();
     back = button(tr("后退"), 'ArrowLeft', () => void this.travel(-1));
     forward = button(tr("前进"), 'ArrowRight', () => void this.travel(1));
     entries: Entry[] = [];
@@ -490,7 +493,7 @@ class Pane {
         };
         this.searchBar.hidden = true;
         this.searchBar.append(icon('Search'), this.searchInput, button(tr('关闭搜索'), 'X', () => { this.toggleSearch(false); this.viewport.focus(); }));
-        nav.append(this.back, this.forward, button(tr("上级目录"), 'ArrowUp', () => void this.navigate(parent(this.location))), this.addressBar, this.searchButton, button(tr("刷新"), 'RefreshCw', () => void this.refresh()));
+        nav.append(this.back, this.forward, this.upButton, this.addressBar, this.searchButton, button(tr("刷新"), 'RefreshCw', () => void this.refresh()));
         nav.onsubmit = e => { e.preventDefault(); void attempt(async () => {
             const location = parseAddress(this.pathInput.value, settings.servers, home);
             this.renderAddress(); this.viewport.focus();
@@ -559,7 +562,9 @@ class Pane {
         this.root.onpointerdown = () => this.activate();
         this.loading.setAttribute('role', 'status');
         this.loading.hidden = true;
-        this.root.append(heading, nav, this.searchBar, columns, this.viewport, this.loading, this.counter);
+        this.returnRow.hidden = true;
+        this.returnRow.tabIndex = -1;
+        this.root.append(heading, nav, this.searchBar, columns, this.returnRow, this.viewport, this.loading, this.counter);
         this.renderPlaces();
         this.activate();
     }
@@ -630,6 +635,35 @@ class Pane {
         this.favoriteButton.title = currentFavorite ? tr("取消收藏当前目录") : tr("收藏当前目录");
         this.favoriteButton.setAttribute('aria-label', this.favoriteButton.title);
     }
+    dragSnapshot() {
+        return {
+            location: this.location, entries: this.entries, history: this.history, index: this.index,
+            selection: new Set(this.selection), anchor: this.anchor, scroll: this.viewport.scrollTop,
+            search: this.searchInput.value, request: this.request, navigated: false,
+        };
+    }
+    restoreDrag(snapshot: ReturnType<Pane['dragSnapshot']>) {
+        if (this.request !== snapshot.request) return;
+        if (snapshot.navigated) {
+            // Invalidate any outstanding list request before restoring the cached rows.
+            this.request++;
+            this.busy = false;
+            this.root.classList.remove('is-loading');
+            this.location = snapshot.location;
+            this.entries = snapshot.entries;
+            this.history = snapshot.history;
+            this.index = snapshot.index;
+            this.back.disabled = this.index <= 0;
+            this.forward.disabled = this.index >= this.history.length - 1;
+            this.selection = snapshot.selection;
+            this.anchor = snapshot.anchor;
+            this.searchInput.value = snapshot.search;
+            this.renderPlaces();
+            this.resort();
+        }
+        this.viewport.scrollTop = snapshot.scroll;
+        this.renderRows();
+    }
     async navigate(loc: Location, historyIndex?: number, refresh = false) {
         const request = ++this.request;
         let loaded = false;
@@ -682,7 +716,7 @@ class Pane {
     }
     refreshPending = false;
     async refresh() {
-        if (this.busy || tracking?.source === this) { this.refreshPending = true; return; }
+        if (this.busy || tracking?.source === this || dragSnapshots.has(this)) { this.refreshPending = true; return; }
         await this.navigate(this.location, undefined, true);
     }
     async downloadTo(sources: Location[]) {
@@ -723,12 +757,13 @@ class Pane {
         const request = this.request;
         let sources: Location[] | null = null;
         let badge: HTMLElement | null = null;
+        let previousSelection: Set<string> | undefined;
         const move = (e: PointerEvent) => {
             if (e.pointerId !== event.pointerId) return;
             if (request !== this.request || this.busy || modalOpen) { finish(); return; }
             if (!sources) {
                 if (Math.hypot(e.clientX - event.clientX, e.clientY - event.clientY) < 6) return;
-                if (!this.selection.has(entry.name)) { this.selection = new Set([entry.name]); this.renderSelection(); }
+                if (!this.selection.has(entry.name)) { previousSelection = this.selection; this.selection = new Set([entry.name]); this.renderSelection(); }
                 if (this.sorted.some(item => this.selection.has(item.name) && item.isLink)) { finish(); message(tr("请选择实际文件，不能拖动符号链接")); return; }
                 sources = this.selected();
                 this.viewport.setPointerCapture(e.pointerId);
@@ -755,16 +790,21 @@ class Pane {
             }
             trackDrop(e.clientX, e.clientY, this);
         };
-        const finish = () => {
+        const blur = () => finish();
+        const finish = (accepted?: Pane) => {
             document.removeEventListener('pointermove', move);
             document.removeEventListener('pointerup', up);
             document.removeEventListener('pointercancel', cancel);
-            document.removeEventListener('keydown', escape);
-            window.removeEventListener('blur', finish);
+            document.removeEventListener('keydown', escape, true);
+            window.removeEventListener('blur', blur);
             badge?.remove();
             if (this.viewport.hasPointerCapture(event.pointerId)) this.viewport.releasePointerCapture(event.pointerId);
             document.body.classList.remove('file-dragging');
-            stopTracking();
+            stopTracking(accepted);
+            if (!accepted && previousSelection && this.request === request) {
+                this.selection = previousSelection;
+                this.renderSelection();
+            }
             if (this.refreshPending && !this.busy) { this.refreshPending = false; void this.refresh(); }
             if (sources) this.suppressClickUntil = performance.now() + 250;
         };
@@ -772,18 +812,22 @@ class Pane {
             if (e.pointerId !== event.pointerId) return;
             const target = dropTargetAt(e.clientX, e.clientY);
             const destination = target && target.pane !== this && request === this.request && !this.busy && dropDestination(target);
-            finish();
+            finish(sources && destination ? target!.pane : undefined);
             if (sources && destination) { e.preventDefault(); target!.pane.activate(); void transfer(sources, destination, false); }
         };
         const cancel = (e: PointerEvent) => { if (e.pointerId === event.pointerId) finish(); };
-        const escape = (e: KeyboardEvent) => { if (e.key === 'Escape') finish(); };
+        const escape = (e: KeyboardEvent) => {
+            if (e.key !== 'Escape') return;
+            if (sources) { e.preventDefault(); e.stopImmediatePropagation(); }
+            finish();
+        };
         // Native file drops intercept HTML5 DnD in WebView2, so internal drags
         // use pointer events on both platforms and remain independent of it.
         document.addEventListener('pointermove', move, { passive: false });
         document.addEventListener('pointerup', up);
         document.addEventListener('pointercancel', cancel);
-        document.addEventListener('keydown', escape);
-        window.addEventListener('blur', finish);
+        document.addEventListener('keydown', escape, true);
+        window.addEventListener('blur', blur);
     }
     selected() { return this.sorted.filter(e => this.selection.has(e.name)).map(e => child(this.location, e.name)); }
     editAddress() {
@@ -835,6 +879,7 @@ class Pane {
                 void this.navigate(part.location);
             };
             item.title = address(part.location, settings.servers);
+            this.crumbLocations.set(item, part.location);
             item.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') e.stopPropagation(); };
             if (index === parts.length - 1) item.setAttribute('aria-current', 'location');
             this.breadcrumbs.append(item);
@@ -978,17 +1023,27 @@ class Pane {
 const panes = [new Pane(0), new Pane(1)];
 let tracking: { x: number; y: number; source?: Pane } | undefined;
 let scrollTimer = 0;
-let hoverTimer = 0;
-let hoverKey = '';
+const hover = new DragHover();
+const dragSnapshots = new Map<Pane, ReturnType<Pane['dragSnapshot']>>();
+function rememberPane(pane: Pane) {
+    const snapshot = dragSnapshots.get(pane) ?? pane.dragSnapshot();
+    dragSnapshots.set(pane, snapshot);
+    return snapshot;
+}
 let enteredAt: { x: number; y: number } | undefined;
 
-function stopTracking() {
+function stopTracking(accepted?: Pane) {
     clearInterval(scrollTimer);
-    clearTimeout(hoverTimer);
-    hoverKey = '';
+    hover.ready('', 0);
     enteredAt = tracking = undefined;
-    document.body.classList.remove('valid-drop');
+    document.body.classList.remove('valid-drop', 'drag-navigating');
     clearDropHighlights();
+    for (const [pane, snapshot] of dragSnapshots) {
+        pane.returnRow.hidden = true;
+        if (pane !== accepted) pane.restoreDrag(snapshot);
+        dragSnapshots.delete(pane);
+        if (pane.refreshPending && !pane.busy) { pane.refreshPending = false; void pane.refresh(); }
+    }
 }
 function trackDrop(x: number, y: number, source?: Pane) {
     if (!tracking) scrollTimer = window.setInterval(() => updateDrop(true), 25);
@@ -996,40 +1051,67 @@ function trackDrop(x: number, y: number, source?: Pane) {
     if (enteredAt && Math.hypot(x - enteredAt.x, y - enteredAt.y) > 5) enteredAt = undefined;
     updateDrop(false);
 }
+function navigationAt(x: number, y: number, source?: Pane) {
+    if (modalOpen || source?.busy) return;
+    const control = document.elementFromPoint(x, y)?.closest<HTMLElement>('button');
+    if (!control) return;
+    const pane = panes.find(p => p !== source && p.root.contains(control));
+    if (!pane) return;
+    const up = control === pane.upButton || control === pane.returnRow;
+    const location = up ? dragParent(pane.location) : pane.crumbLocations.get(control);
+    if (!location || location.path === pane.location.path) return;
+    const key = control === pane.upButton ? 'up' : control === pane.returnRow ? 'return' : 'crumb:' + location.path;
+    return { pane, control, location, key: pane.id + ':' + key };
+}
+
+function springOpen(pane: Pane, location: Location, x: number, y: number) {
+    const snapshot = rememberPane(pane);
+    snapshot.navigated = true;
+    enteredAt = { x, y };
+    const pending = pane.navigate(location);
+    const request = snapshot.request = pane.request;
+    void pending.then(() => {
+        if (dragSnapshots.get(pane) === snapshot && pane.request === request) {
+            pane.returnRow.hidden = !dragParent(pane.location);
+        }
+    });
+}
 function updateDrop(tick: boolean) {
     if (!tracking) return;
     const { x, y, source } = tracking;
     const target = dropTargetAt(x, y);
+    const nav = !target && navigationAt(x, y, source);
     const valid = target && target.pane !== source && !source?.busy && dropDestination(target);
     let scrolling = false;
     if (target && target.pane !== source && !target.busy) {
         const view = target.pane.viewport;
         const { top, bottom } = view.getBoundingClientRect();
-        const delta = edgeScroll(y, top, bottom);
+        const delta = enteredAt ? 0 : edgeScroll(y, top, bottom);
         scrolling = delta < 0 ? view.scrollTop > 0 : delta > 0 && view.scrollTop + view.clientHeight < view.scrollHeight - 1;
-        if (tick && scrolling) view.scrollTop += delta;
+        if (tick && scrolling) {
+            rememberPane(target.pane);
+            view.scrollTop += delta;
+        }
     }
     if (source) document.body.classList.toggle('valid-drop', !!valid);
-    const key = valid && target.entry?.isDir && !scrolling && !enteredAt
-        ? JSON.stringify([target.pane.id, target.pane.request, valid.path]) : '';
-    if (key !== hoverKey) {
-        clearTimeout(hoverTimer);
-        hoverKey = key;
-        if (key && valid) hoverTimer = window.setTimeout(() => {
-            if (!tracking || hoverKey !== key || modalOpen || target.pane.busy) return;
-            const current = dropTargetAt(tracking.x, tracking.y);
-            if (current?.pane !== target.pane || current.entry !== target.entry) return;
-            enteredAt = { x: tracking.x, y: tracking.y };
-            void target.pane.navigate(valid);
-        }, 700);
+    const folder = valid && target.entry?.isDir && !scrolling && !enteredAt;
+    const key = nav ? nav.key : folder ? JSON.stringify([target.pane.id, target.pane.request, valid.path]) : '';
+    if (!enteredAt && !(nav && nav.pane.busy) && hover.ready(key, performance.now())) {
+        if (nav) springOpen(nav.pane, nav.location, x, y);
+        else if (folder) springOpen(target.pane, valid, x, y);
     }
     if (!tick || scrolling || (valid ? !target.pane.root.classList.contains('drop-target') ||
         (!!target.entry?.isDir !== !!target.row?.classList.contains('folder-drop')) : !!document.querySelector('.drop-target'))) {
         clearDropHighlights();
         if (valid) highlightDrop(target);
     }
+    const highlighted = document.querySelector('.drag-nav-hover');
+    if (highlighted && (!nav || highlighted !== nav.control)) highlighted.classList.remove('drag-nav-hover');
+    if (nav) nav.control.classList.add('drag-nav-hover');
+    document.body.classList.toggle('drag-navigating', !!nav);
 }
 function clearDropHighlights() {
+    document.querySelector('.drag-nav-hover')?.classList.remove('drag-nav-hover');
     document.querySelectorAll('.drop-target, .folder-drop').forEach(element => element.classList.remove('drop-target', 'folder-drop'));
 }
 function dropTargetAt(x: number, y: number) {
@@ -1304,11 +1386,11 @@ async function start() {
                 trackDrop(payload.position.x / scale, payload.position.y / scale);
                 return;
             }
-            handleNativeDrop(payload, scale, {
+            const drop = handleNativeDrop(payload, scale, {
                 clear: clearDropHighlights, target: dropTargetAt, highlight: highlightDrop,
                 transfer: (sources, destination) => void transfer(sources, destination, false),
             });
-            stopTracking();
+            stopTracking(drop?.pane);
         });
         await listen('open-settings', () => void showSettings());
         await ipc('configure_menu', { english: language === 'en' });

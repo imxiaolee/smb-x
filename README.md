@@ -28,7 +28,9 @@ Drag files or folders from Finder / File Explorer into the local or NAS pane. Dr
 
 Drag selected SMB items out of the window onto Finder, File Explorer, or the desktop to copy them. Remote originals are preserved. On Windows, Explorer handles progress and conflicts. Keep SMB X running until copying finishes. For relative paths of 260 UTF-16 units or longer, or to use the built-in queue, right-click **Download to…**. Downloaded files stay closed.
 
-While dragging between panes, hover over a folder for about 700 ms to enter it or move near the top or bottom to scroll. Choose **Keep both** to automatically rename the incoming item. Check **Apply to remaining conflicts in this batch** to repeat Skip, Keep both, or Replace for the rest of the batch. A file cannot replace a folder or vice versa. Use the folder icon on a completed task to open its destination.
+When dragging between panes or from the desktop, hover over a folder for about 700 ms to enter it. Move near the list edges to scroll. Hover over the temporary **Back to parent folder** row or the up arrow to go up one level. Move away and hover again to go up another level, or hover over an ancestor in the path to jump there. Release over the file list to transfer. Cancelling or dropping outside a valid target restores the original folder, filter, selection and scroll position.
+
+Choose **Keep both** to automatically rename the incoming item. Check **Apply to remaining conflicts in this batch** to repeat Skip, Keep both, or Replace for the rest of the batch. A file cannot replace a folder or vice versa. Use the folder icon on a completed task to open its destination.
 
 ## Download
 

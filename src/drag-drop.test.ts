@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { affectedBy, conflictActions, conflictDecision, type Task } from "./core";
-import { edgeScroll, dropDestination, handleNativeDrop, nativeDropScale, type DropTarget } from './drag-drop';
+import { DragHover, dragParent, edgeScroll, dropDestination, handleNativeDrop, nativeDropScale, type DropTarget } from './drag-drop';
 
 const location = { connection: 'nas', path: '/共享资料' };
 const folder = { name: '子目录', isDir: true, isLink: false, size: 0, modified: null };
@@ -105,5 +105,34 @@ describe('transfer interactions', () => {
     expect(edgeScroll(110,10,210)).toBe(0);
     expect(edgeScroll(205,10,210)).toBeGreaterThan(0);
     expect(edgeScroll(211,10,210)).toBe(0);
+  });
+});
+
+describe('navigation during a drag', () => {
+  it('waits 700 ms per target and requires leaving the return control to go up again', () => {
+    const hover = new DragHover();
+    expect(hover.ready('folder', 0)).toBe(false);
+    expect(hover.ready('return', 600)).toBe(false);
+    expect(hover.ready('return', 1299)).toBe(false);
+    expect(hover.ready('return', 1300)).toBe(true);
+    expect(hover.ready('return', 4000)).toBe(false);
+    expect(hover.ready('', 4001)).toBe(false);
+    expect(hover.ready('return', 4050)).toBe(false);
+    expect(hover.ready('return', 4750)).toBe(true);
+  });
+
+  it('stops at the drive, filesystem, and share roots', () => {
+    for (const path of ['C:\\', 'C:/', '/']) expect(dragParent({ connection: null, path })).toBeNull();
+    expect(dragParent({connection:'nas', path:'/'})).toBeNull();
+    expect(dragParent({connection:'nas', path:'/文件/照片'})).toEqual({connection:'nas', path:'/文件'});
+    expect(dragParent({connection:null, path:'C:\\Users'})).toEqual({connection:null, path:'C:\\'});
+  });
+
+  it('retains only the destination that accepted a native drop', () => {
+    const handlers = fixture();
+    const position = {x:12,y:30};
+    expect(handleNativeDrop({type:'leave'},1,handlers)).toBeUndefined();
+    expect(handleNativeDrop({type:'drop',position,paths:[]},1,handlers)).toBeUndefined();
+    expect(handleNativeDrop({type:'drop',position,paths:['/tmp/a']},1,handlers)?.location).toEqual(location);
   });
 });

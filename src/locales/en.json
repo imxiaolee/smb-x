@@ -1,4 +1,5 @@
 {
+ "返回上一级":"Back to parent folder",
  "请选择实际文件，不能拖动符号链接":"Select real files instead of symbolic links.",
  "下载到…":"Download to…", "在资源管理器中显示":"Show in File Explorer", "保留两者":"Keep both", "应用于本批次剩余冲突":"Apply to remaining conflicts in this batch", "文件与文件夹同名":"File and folder names conflict", "打开所在文件夹":"Open containing folder",
  "共享名称（可选）":"Share name (optional)",
