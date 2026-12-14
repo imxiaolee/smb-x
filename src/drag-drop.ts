@@ -14,6 +14,12 @@ type NativeDrop = { type: 'leave' } | {
     position: { x: number; y: number };
     paths?: string[];
 };
+export function nativeDropScale(userAgent: string, devicePixelRatio: number): number {
+    // In the locked Wry 0.55.1, AppKit drag positions are already logical
+    // points. Windows reports physical pixels. Dividing Mac positions again
+    // on Retina screens maps a right-pane drop into the left pane.
+    return /Macintosh|Mac OS X/.test(userAgent) ? 1 : devicePixelRatio || 1;
+}
 export function handleNativeDrop<T extends DropTarget>(event: NativeDrop, scale: number, handlers: {
     clear: () => void;
     target: (x: number, y: number) => T | null;
@@ -22,7 +28,7 @@ export function handleNativeDrop<T extends DropTarget>(event: NativeDrop, scale:
 }) {
     handlers.clear();
     if (event.type === 'leave') return;
-    // Tauri reports physical pixels; DOM hit testing uses CSS pixels.
+    // Convert the platform's native coordinates to CSS pixels for hit testing.
     const target = handlers.target(event.position.x / scale, event.position.y / scale);
     const destination = target && dropDestination(target);
     if (!target || !destination) return;
@@ -32,4 +38,12 @@ export function handleNativeDrop<T extends DropTarget>(event: NativeDrop, scale:
     }
     const sources = [...new Set(event.paths || [])].filter(path => path.length > 0).map(path => ({ connection: null, path }));
     if (sources.length) handlers.transfer(sources, destination);
+}
+
+export function edgeScroll(y: number, top: number, bottom: number) {
+    const band = Math.min(36, (bottom - top) / 4);
+    if (band <= 0 || y < top || y > bottom) return 0;
+    const edge = Math.min(y - top, bottom - y);
+    if (edge >= band) return 0;
+    return (y - top < bottom - y ? -1 : 1) * Math.ceil(16 * (1 - edge / band));
 }

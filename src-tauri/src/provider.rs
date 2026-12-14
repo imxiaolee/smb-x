@@ -2,7 +2,7 @@
 use crate::model::*;
 use async_trait::async_trait;
 use smb2::{client::{ClientConfig, SmbClient, Tree, stream::{FileReader, FileWriter}}, ErrorKind};
-use std::{collections::HashMap, path::Path, sync::Arc, time::{Duration, SystemTime, UNIX_EPOCH}};
+use std::{collections::HashMap, future::Future, path::Path, sync::Arc, time::{Duration, SystemTime, UNIX_EPOCH}};
 use tokio::{fs, io::{AsyncReadExt, AsyncWriteExt}};
 
 pub const CHUNK: usize = 1024 * 1024;
@@ -139,10 +139,42 @@ fn remote(path: &str) -> Result<String> {
     // hierarchy in slash form and let the crate perform the wire conversion.
     Ok(path.trim_start_matches(['/', '\\']).replace('\\', "/"))
 }
+
+fn needs_session_recovery(error: &smb2::Error) -> bool {
+    match error {
+        smb2::Error::Io(error) => matches!(error.kind(),
+            std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::ConnectionReset |
+            std::io::ErrorKind::NotConnected | std::io::ErrorKind::BrokenPipe |
+            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::TimedOut),
+        _ => matches!(error.kind(), ErrorKind::ConnectionLost | ErrorKind::SessionExpired | ErrorKind::TimedOut),
+    }
+}
+
+/// Only read-only directory loads may be replayed, once. Permission/path errors
+/// must stay visible and must not churn sessions. Never use this for mutations.
+async fn recover_directory_read<T>(result: smb2::Result<T>, recover_and_retry: impl Future<Output = smb2::Result<T>>) -> smb2::Result<T> {
+    match result {
+        Err(error) if needs_session_recovery(&error) => recover_and_retry.await,
+        other => other,
+    }
+}
+
 #[async_trait]
 impl FileSystemProvider for SmbFileSystem {
     async fn list(&mut self, path: &str) -> Result<Vec<Entry>> {
-        self.client.list_directory(&mut self.tree, &remote(path)?).await.map_err(err)?.into_iter().filter(|e| e.name != "." && e.name != "..").map(|e| {
+        let path = remote(path)?;
+        let result = self.client.list_directory(&mut self.tree, &path).await;
+        // auto_reconnect only handles a subset of disconnect errors. In
+        // particular, an expired NAS session or tree can leave the cached
+        // provider permanently unusable. Restore the session AND share while
+        // retaining the shared provider mutex, then reload the same directory.
+        let entries = recover_directory_read(result, async {
+            let share = self.tree.share_name.clone();
+            self.client.reconnect().await?;
+            self.tree = self.client.connect_share(&share).await?;
+            self.client.list_directory(&mut self.tree, &path).await
+        }).await.map_err(err)?;
+        entries.into_iter().filter(|e| e.name != "." && e.name != "..").map(|e| {
             validate_name(&e.name)?;
             Ok(Entry { name: e.name, is_dir: e.is_directory, size: e.size, modified: timestamp(e.modified.to_system_time()), is_link: false })
         }).collect()
@@ -193,6 +225,58 @@ pub async fn delete_tree(provider: &mut dyn FileSystemProvider, location: &Locat
 #[cfg(test)]
 mod tests {
     use super::*;
+    use smb2::types::{Command, status::NtStatus};
+
+    fn directory_error(status: NtStatus) -> smb2::Error {
+        smb2::Error::Protocol { status, command: Command::QueryDirectory }
+    }
+
+    #[tokio::test]
+    async fn directory_load_recovers_expired_or_disconnected_sessions() {
+        for error in [smb2::Error::SessionExpired, smb2::Error::Disconnected, smb2::Error::Timeout,
+            smb2::Error::Io(std::io::ErrorKind::ConnectionReset.into()),
+            directory_error(NtStatus::NETWORK_SESSION_EXPIRED),
+            directory_error(NtStatus::USER_SESSION_DELETED),
+            directory_error(NtStatus::NETWORK_NAME_DELETED)] {
+            let mut attempts = 0;
+            let entries = recover_directory_read(Err(error), async {
+                attempts += 1;
+                Ok(vec!["nested/file.txt"])
+            }).await.unwrap();
+            assert_eq!(attempts, 1);
+            assert_eq!(entries, vec!["nested/file.txt"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn directory_recovery_is_bounded_and_next_refresh_can_retry() {
+        let mut attempts = 0;
+        let result = recover_directory_read::<Vec<Entry>>(Err(smb2::Error::SessionExpired), async {
+            attempts += 1;
+            Err(smb2::Error::Disconnected)
+        }).await;
+        assert!(matches!(result, Err(smb2::Error::Disconnected)));
+        assert_eq!(attempts, 1);
+        let result = recover_directory_read(Err(smb2::Error::Disconnected), async { Ok(vec!["file.txt"]) }).await;
+        assert_eq!(result.unwrap(), vec!["file.txt"]);
+    }
+
+    #[tokio::test]
+    async fn healthy_loads_and_non_connection_errors_do_not_reconnect() {
+        let entries = recover_directory_read(Ok(vec!["file.txt"]), async { panic!("healthy session reconnected") }).await.unwrap();
+        assert_eq!(entries, vec!["file.txt"]);
+        for error in [
+            smb2::Error::Auth { message: "invalid password".into() },
+            smb2::Error::Io(std::io::ErrorKind::PermissionDenied.into()),
+            smb2::Error::Io(std::io::ErrorKind::NotFound.into()),
+            directory_error(NtStatus::ACCESS_DENIED),
+            directory_error(NtStatus::OBJECT_PATH_NOT_FOUND),
+        ] {
+            let kind = error.kind();
+            let result = recover_directory_read::<Vec<Entry>>(Err(error), async { panic!("non-connection error reconnected") }).await;
+            assert_eq!(result.unwrap_err().kind(), kind);
+        }
+    }
 
     #[test]
     fn remote_path_keeps_nested_components_for_smb_encoder() {

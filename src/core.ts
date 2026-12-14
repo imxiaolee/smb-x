@@ -41,6 +41,8 @@ export interface Task {
     speed: number;
     error: string | null;
     conflict: string | null;
+    canReplace: boolean;
+    targetName?: string;
     skipped: number;
 }
 export const terminal = (s: string) => ['success', 'skipped', 'failed', 'cancelled'].includes(s);
@@ -69,6 +71,31 @@ export function parent(location: Location): Location {
         result += '\\';
     return { ...location, path: result };
 }
+export function affectedBy(location: Location, task: Task, windows: boolean) {
+    function contains(root: Location, includeChildren: boolean) {
+        if (root.connection !== location.connection) return false;
+        const key = (path: string) => {
+            const normalized = path.replace(/\\/g, '/').replace(/\/+$/, '');
+            return windows || root.connection ? normalized.toLowerCase() : normalized;
+        };
+        const a = key(root.path), b = key(location.path);
+        return a === b || (includeChildren && b.startsWith(a + '/'));
+    }
+    return contains(task.destination, false) || contains(child(task.destination, task.targetName || task.name), true)
+        || (task.moving && (contains(parent(task.source), false) || contains(task.source, true)));
+}
+
+export function conflictActions(canReplace: boolean) {
+    const actions = [{ label: tr('跳过'), value: 'skip', secondary: true },
+        { label: tr('保留两者'), value: 'rename', secondary: true }];
+    if (canReplace) actions.push({ label: tr('替换'), value: 'replace', secondary: false });
+    return actions;
+}
+
+export function conflictDecision(action: string, applyAll: boolean) {
+    return applyAll && action !== 'cancel' ? action + '_all' : action;
+}
+
 export function sortEntries(entries: Entry[], key: 'name' | 'size' | 'modified' | 'type', direction = 1): Entry[] {
     return [...entries].sort((a, b) => {
         if (a.isDir !== b.isDir)

@@ -1,12 +1,13 @@
 [package]
 name = "smbx"
-version = "1.0.2"
+version = "1.0.3"
 license = "MIT"
 description = "Lightweight dual-pane SMB file manager for macOS and Windows"
 edition = "2021"
 rust-version = "1.88"
 
 [build-dependencies]
+cc = "1"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]

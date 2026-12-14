@@ -4,8 +4,8 @@ import { invoke, isTauri } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { listen } from '@tauri-apps/api/event';
 import { createElement, Folder, File, Server as ServerIcon, HardDrive, ArrowLeft, ArrowRight, ArrowUp, RefreshCw, Plus, Star, X, MoreHorizontal, ArrowRightLeft, CircleCheck, Check, CircleAlert, LoaderCircle, Copy, Trash2, Pencil, FolderPlus, Download, Link, Settings2, Search } from 'lucide';
-import { type Location, type Entry, type Settings, type Server, type Task, child, parent, sortEntries, filterEntries, initialMatch, type, bytes, virtualRange, address, parseAddress, terminal, favoritesFor, resizeColumns, ROW_HEIGHT } from './core';
-import { dropDestination, handleNativeDrop } from './drag-drop';
+import { type Location, type Entry, type Settings, type Server, type Task, affectedBy, conflictActions, conflictDecision, child, parent, sortEntries, filterEntries, initialMatch, type, bytes, virtualRange, address, parseAddress, terminal, favoritesFor, resizeColumns, ROW_HEIGHT } from './core';
+import { edgeScroll, dropDestination, handleNativeDrop, nativeDropScale } from './drag-drop';
 const icons = { Folder, File, ServerIcon, HardDrive, ArrowLeft, ArrowRight, ArrowUp, RefreshCw, Plus, Star, X, MoreHorizontal, ArrowRightLeft, CircleCheck, Check, CircleAlert, LoaderCircle, Copy, Trash2, Pencil, FolderPlus, Download, Link, Settings2, Search };
 type Icon = keyof typeof icons;
 function icon(name: Icon) { const el = createElement(icons[name]); el.setAttribute('aria-hidden', 'true'); return el; }
@@ -28,6 +28,7 @@ let settings: Settings = { servers: [], favorites: [] };
 let home = '/';
 let active = 0;
 let tasks: Task[] = [];
+let exporting = false;
 let clipboard: {
     sources: Location[];
     moving: boolean;
@@ -114,6 +115,7 @@ function dialog(title: string, detail: string, fields: HTMLElement[], actions: {
     label: string;
     value: string;
     danger?: boolean;
+    secondary?: boolean;
 }[], cls = ''): Promise<{
     value: string;
     data: FormData;
@@ -130,7 +132,7 @@ function dialog(title: string, detail: string, fields: HTMLElement[], actions: {
         const footer = el('div', 'dialog-actions');
         footer.append(button(tr("取消"), undefined, () => finish(null), 'secondary'));
         for (const a of actions) {
-            const b = button(a.label, undefined, undefined, a.danger ? 'danger' : 'primary');
+            const b = button(a.label, undefined, undefined, a.danger ? 'danger' : a.secondary ? 'secondary' : 'primary');
             b.type = 'submit';
             b.value = a.value;
             footer.append(b);
@@ -549,7 +551,7 @@ class Pane {
         this.viewport.append(this.space);
         this.viewport.onscroll = () => this.renderRows();
         new ResizeObserver(() => this.renderRows()).observe(this.viewport);
-        this.viewport.onclick = e => { if (!(e.target as HTMLElement).closest('.file-row')) {
+        this.viewport.onclick = e => { if (performance.now() < this.suppressClickUntil) return; if (!(e.target as HTMLElement).closest('.file-row')) {
             this.selection.clear();
             this.renderRows();
         } };
@@ -641,8 +643,9 @@ class Pane {
                 return;
             if (loc.connection !== this.location.connection || loc.path !== this.location.path) this.searchInput.value = '';
             this.location = { ...loc };
+            const anchorName = refresh ? this.sorted[this.anchor]?.name : undefined;
             this.entries = entries;
-            this.selection.clear();
+            if (!refresh) this.selection.clear();
             if (historyIndex !== undefined)
                 this.index = historyIndex;
             else if (!refresh) {
@@ -656,9 +659,9 @@ class Pane {
             this.renderPlaces();
             this.back.disabled = this.index <= 0;
             this.forward.disabled = this.index >= this.history.length - 1;
-            this.viewport.scrollTop = 0;
-            this.anchor = 0;
+            if (!refresh) { this.viewport.scrollTop = 0; this.anchor = 0; }
             this.resort();
+            if (anchorName) this.anchor = Math.max(0, this.sorted.findIndex(e => e.name === anchorName));
             loaded = true;
         }
         catch (e) {
@@ -673,10 +676,21 @@ class Pane {
                 this.busy = false;
                 this.root.classList.remove('is-loading');
                 if (loaded) this.renderEmpty();
+                if (this.refreshPending) { this.refreshPending = false; void this.refresh(); }
             }
         }
     }
-    refresh() { return this.navigate(this.location, undefined, true); }
+    refreshPending = false;
+    async refresh() {
+        if (this.busy || tracking?.source === this) { this.refreshPending = true; return; }
+        await this.navigate(this.location, undefined, true);
+    }
+    async downloadTo(sources: Location[]) {
+        await attempt(async () => {
+            const path = await ipc<string | null>('pick_folder');
+            if (path) await transfer(sources, { connection: null, path }, false);
+        });
+    }
     async travel(delta: number) { const i = this.index + delta; if (i >= 0 && i < this.history.length)
         await this.navigate(this.history[i], i); }
     resort() {
@@ -715,7 +729,9 @@ class Pane {
             if (!sources) {
                 if (Math.hypot(e.clientX - event.clientX, e.clientY - event.clientY) < 6) return;
                 if (!this.selection.has(entry.name)) { this.selection = new Set([entry.name]); this.renderSelection(); }
+                if (this.sorted.some(item => this.selection.has(item.name) && item.isLink)) { finish(); message(tr("请选择实际文件，不能拖动符号链接")); return; }
                 sources = this.selected();
+                this.viewport.setPointerCapture(e.pointerId);
                 badge = el('div', 'drag-badge', tr('{0} 个项目', sources.length));
                 document.body.append(badge);
                 document.body.classList.add('file-dragging');
@@ -724,9 +740,20 @@ class Pane {
             this.suppressClickUntil = performance.now() + 250;
             badge!.style.left = `${e.clientX + 12}px`;
             badge!.style.top = `${e.clientY + 12}px`;
-            clearDropHighlights();
-            const target = dropTargetAt(e.clientX, e.clientY);
-            if (target && target.pane !== this && dropDestination(target)) highlightDrop(target);
+            // Hand off while the OS still has the left button down.
+            if (isTauri() && this.location.connection && (e.clientX <= 2 || e.clientY <= 2 ||
+                e.clientX >= innerWidth - 3 || e.clientY >= innerHeight - 3)) {
+                const items = this.sorted.filter(item => this.selection.has(item.name)).map(item => ({
+                    source: child(this.location, item.name), directory: item.isDir,
+                }));
+                finish();
+                if (!exporting) {
+                    exporting = true;
+                    void attempt(() => ipc('drag_remote', { items })).finally(() => { exporting = false; });
+                }
+                return;
+            }
+            trackDrop(e.clientX, e.clientY, this);
         };
         const finish = () => {
             document.removeEventListener('pointermove', move);
@@ -735,8 +762,10 @@ class Pane {
             document.removeEventListener('keydown', escape);
             window.removeEventListener('blur', finish);
             badge?.remove();
+            if (this.viewport.hasPointerCapture(event.pointerId)) this.viewport.releasePointerCapture(event.pointerId);
             document.body.classList.remove('file-dragging');
-            clearDropHighlights();
+            stopTracking();
+            if (this.refreshPending && !this.busy) { this.refreshPending = false; void this.refresh(); }
             if (sources) this.suppressClickUntil = performance.now() + 250;
         };
         const up = (e: PointerEvent) => {
@@ -871,8 +900,9 @@ class Pane {
         if (entry.isDir)
             await this.navigate(loc);
         else if (loc.connection) {
-            const answer = await dialog(tr("下载文件"), tr("将 {0} 下载到本机 Downloads 文件夹？", entry.name), [], [{ label: tr("下载"), value: 'download' }]);
-            if (answer)
+            const answer = await dialog(tr("下载文件"), tr("将 {0} 下载到本机 Downloads 文件夹？", entry.name), [], [{ label: tr("下载到…"), value: 'pick' }, { label: tr("下载"), value: 'download' }]);
+            if (answer?.value === 'pick') await this.downloadTo([loc]);
+            else if (answer)
                 await transfer([loc], child({ connection: null, path: home }, 'Downloads'), false);
         }
         else
@@ -930,7 +960,8 @@ class Pane {
         const reveal = n === 1 ? this.selected()[0] : this.location;
         return [
             { label: tr("打开 / 下载"), disabled: n !== 1 || this.busy, run: () => void this.open(this.sorted.find(e => this.selection.has(e.name))!) },
-            { label: tr("在访达中显示"), disabled: this.location.connection !== null || n > 1, run: () => void attempt(() => ipc('reveal_local', { location: reveal })) },
+            ...(this.location.connection ? [{ label: tr("下载到…"), disabled: !n || this.busy, run: () => void this.downloadTo(this.selected()) }] : []),
+            { label: isMac ? tr("在访达中显示") : tr("在资源管理器中显示"), disabled: this.location.connection !== null || n > 1, run: () => void attempt(() => ipc('reveal_local', { location: reveal })) },
             { label: tr("复制到另一栏"), disabled: !n || this.busy, run: () => void transfer(this.selected(), panes[1 - this.id].location, false) },
             { label: tr("移动到另一栏"), disabled: !n || this.busy, run: () => void transfer(this.selected(), panes[1 - this.id].location, true) },
             { label: tr("复制"), disabled: !n, run: () => void this.copy(false) },
@@ -945,6 +976,59 @@ class Pane {
     }
 }
 const panes = [new Pane(0), new Pane(1)];
+let tracking: { x: number; y: number; source?: Pane } | undefined;
+let scrollTimer = 0;
+let hoverTimer = 0;
+let hoverKey = '';
+let enteredAt: { x: number; y: number } | undefined;
+
+function stopTracking() {
+    clearInterval(scrollTimer);
+    clearTimeout(hoverTimer);
+    hoverKey = '';
+    enteredAt = tracking = undefined;
+    document.body.classList.remove('valid-drop');
+    clearDropHighlights();
+}
+function trackDrop(x: number, y: number, source?: Pane) {
+    if (!tracking) scrollTimer = window.setInterval(() => updateDrop(true), 25);
+    tracking = { x, y, source };
+    if (enteredAt && Math.hypot(x - enteredAt.x, y - enteredAt.y) > 5) enteredAt = undefined;
+    updateDrop(false);
+}
+function updateDrop(tick: boolean) {
+    if (!tracking) return;
+    const { x, y, source } = tracking;
+    const target = dropTargetAt(x, y);
+    const valid = target && target.pane !== source && !source?.busy && dropDestination(target);
+    let scrolling = false;
+    if (target && target.pane !== source && !target.busy) {
+        const view = target.pane.viewport;
+        const { top, bottom } = view.getBoundingClientRect();
+        const delta = edgeScroll(y, top, bottom);
+        scrolling = delta < 0 ? view.scrollTop > 0 : delta > 0 && view.scrollTop + view.clientHeight < view.scrollHeight - 1;
+        if (tick && scrolling) view.scrollTop += delta;
+    }
+    if (source) document.body.classList.toggle('valid-drop', !!valid);
+    const key = valid && target.entry?.isDir && !scrolling && !enteredAt
+        ? JSON.stringify([target.pane.id, target.pane.request, valid.path]) : '';
+    if (key !== hoverKey) {
+        clearTimeout(hoverTimer);
+        hoverKey = key;
+        if (key && valid) hoverTimer = window.setTimeout(() => {
+            if (!tracking || hoverKey !== key || modalOpen || target.pane.busy) return;
+            const current = dropTargetAt(tracking.x, tracking.y);
+            if (current?.pane !== target.pane || current.entry !== target.entry) return;
+            enteredAt = { x: tracking.x, y: tracking.y };
+            void target.pane.navigate(valid);
+        }, 700);
+    }
+    if (!tick || scrolling || (valid ? !target.pane.root.classList.contains('drop-target') ||
+        (!!target.entry?.isDir !== !!target.row?.classList.contains('folder-drop')) : !!document.querySelector('.drop-target'))) {
+        clearDropHighlights();
+        if (valid) highlightDrop(target);
+    }
+}
 function clearDropHighlights() {
     document.querySelectorAll('.drop-target, .folder-drop').forEach(element => element.classList.remove('drop-target', 'folder-drop'));
 }
@@ -955,7 +1039,10 @@ function dropTargetAt(x: number, y: number) {
     const pane = panes.find(pane => pane.viewport.contains(element) || pane.loading.contains(element));
     if (!pane) return null;
     const row = element.closest<HTMLElement>('.file-row');
-    const entry = row ? pane.sorted[Number(row.dataset.index)] : undefined;
+    // After spring-loading a folder, a different child may appear under the
+    // stationary pointer. Drop into the opened folder until the user moves.
+    const stationary = enteredAt && Math.hypot(x - enteredAt.x, y - enteredAt.y) <= 5;
+    const entry = row && !stationary ? pane.sorted[Number(row.dataset.index)] : undefined;
     return { pane, row, entry, location: pane.location, busy: pane.busy };
 }
 function highlightDrop(target: NonNullable<ReturnType<typeof dropTargetAt>>) {
@@ -979,6 +1066,9 @@ const statusNames: Record<string, string> = { queued: tr("等待"), scanning: tr
 let polling = false;
 let taskSignature = '';
 let conflictPrompt = false;
+function batchCheckbox() {
+    return field(tr('应用于本批次剩余冲突'), 'applyAll', '', 'checkbox');
+}
 async function poll() {
     if (!isTauri() || polling)
         return;
@@ -986,7 +1076,7 @@ async function poll() {
     try {
         const next = await ipc<Task[]>('tasks');
         const before = new Map(tasks.map(t => [t.id, t.status]));
-        const completed = next.some(t => terminal(t.status) && before.has(t.id) && !terminal(before.get(t.id)!));
+        const completed = next.filter(t => terminal(t.status) && !terminal(before.get(t.id) || ''));
         if (next.some(t => !before.has(t.id) && !terminal(t.status)))
             setQueue(true);
         tasks = next;
@@ -1000,8 +1090,11 @@ async function poll() {
             conflictPrompt = true;
             void (async () => {
                 try {
-                    const choice = await dialog(tr("目标已存在同名文件"), conflict.conflict || conflict.name, [], [{ label: tr("跳过"), value: 'skip' }, { label: tr("替换"), value: 'replace' }]);
-                    await ipc('task_action', { id: conflict.id, action: choice?.value || 'cancel' });
+                    const choice = await dialog(conflict.canReplace ? tr("目标已存在同名文件") : tr("文件与文件夹同名"),
+                        conflict.conflict || conflict.name, [batchCheckbox()],
+                        conflictActions(conflict.canReplace), 'conflict-dialog conflict-controls');
+                    const action = choice ? conflictDecision(choice.value, choice.data.has('applyAll')) : 'cancel';
+                    await ipc('task_action', { id: conflict.id, action });
                     await poll();
                 }
                 catch (e) {
@@ -1012,10 +1105,8 @@ async function poll() {
                 }
             })();
         }
-        if (completed)
-            for (const pane of panes)
-                if (!pane.busy)
-                    void pane.refresh();
+        for (const pane of panes)
+            if (completed.some(t => affectedBy(pane.location, t, !isMac))) void pane.refresh();
     }
     catch (e) {
         message(String(e));
@@ -1037,7 +1128,7 @@ function renderTasks() {
         row.append(glyph);
         const info = el('div', 'task-info');
         const top = el('div', 'task-title');
-        top.append(el('strong', '', t.name), el('span', `task-state ${t.status}`, `${t.moving ? tr("移动 \u00B7 ") : ''}${statusNames[t.status] || t.status}`));
+        top.append(el('strong', '', t.targetName || t.name), el('span', `task-state ${t.status}`, `${t.moving ? tr("移动 \u00B7 ") : ''}${statusNames[t.status] || t.status}`));
         const paths = el('div', 'task-path', `${address(t.source, settings.servers)} → ${address(t.destination, settings.servers)}`);
         paths.title = paths.textContent!;
         const track = el('progress');
@@ -1048,19 +1139,35 @@ function renderTasks() {
         if (t.error)
             info.append(el('div', 'task-error', localizeError(t.error)));
         if (t.conflict) {
-            const conflict = el('div', 'conflict');
-            conflict.append(el('span', '', tr("目标已存在：{0}", t.conflict)));
-            const controls = el('div');
-            for (const [label, action] of [[tr("替换"), 'replace'], [tr("跳过"), 'skip'], [tr("取消任务"), 'cancel']])
-                controls.append(button(label, undefined, () => void attempt(async () => { await ipc('task_action', { id: t.id, action }); await poll(); }), action === 'replace' ? 'primary' : 'secondary'));
-            conflict.append(controls);
+            const conflict = el('div', 'conflict-panel conflict-controls');
+            const checkbox = batchCheckbox();
+            const controls = el('div', 'dialog-actions');
+            const choose = (value: string) => void attempt(async () => {
+                const action = conflictDecision(value, checkbox.querySelector('input')!.checked);
+                await ipc('task_action', { id: t.id, action });
+                await poll();
+            });
+            controls.append(button(tr('取消'), undefined, () => choose('cancel'), 'secondary'));
+            for (const { label, value, secondary } of conflictActions(t.canReplace))
+                controls.append(button(label, undefined, () => choose(value), secondary ? 'secondary' : 'primary'));
+            conflict.append(el('span', '', tr("目标已存在：{0}", t.conflict)), checkbox, controls);
             info.append(conflict);
         }
         row.append(info);
-        if (!terminal(t.status))
+        if (!terminal(t.status) && !t.conflict)
             row.append(button(tr("取消任务"), 'X', () => void attempt(async () => { await ipc('task_action', { id: t.id, action: 'cancel' }); await poll(); })));
         else if (['failed', 'cancelled'].includes(t.status))
             row.append(button(tr("重试"), 'RefreshCw', () => void attempt(async () => { await ipc('task_action', { id: t.id, action: 'retry' }); await poll(); })));
+        if (t.status === 'success' || t.status === 'skipped') {
+            row.append(button(tr("打开所在文件夹"), 'Folder', () => {
+                if (!t.destination.connection) void attempt(() => ipc('open_folder', { location: t.destination }));
+                else {
+                    const pane = panes.find(p => p.location.connection === t.destination.connection) || panes[active];
+                    pane.activate();
+                    void pane.navigate(t.destination);
+                }
+            }));
+        }
         taskList.append(row);
     }
     const pending = tasks.filter(t => !terminal(t.status));
@@ -1191,12 +1298,18 @@ document.addEventListener('keydown', e => {
 });
 async function start() {
     if (isTauri()) {
-        await getCurrentWindow().onDragDropEvent(({ payload }) => handleNativeDrop(payload, window.devicePixelRatio || 1, {
-            clear: clearDropHighlights,
-            target: dropTargetAt,
-            highlight: highlightDrop,
-            transfer: (sources, destination) => void transfer(sources, destination, false),
-        }));
+        await getCurrentWindow().onDragDropEvent(({ payload }) => {
+            const scale = nativeDropScale(navigator.userAgent, window.devicePixelRatio);
+            if (payload.type === 'over' || payload.type === 'enter') {
+                trackDrop(payload.position.x / scale, payload.position.y / scale);
+                return;
+            }
+            handleNativeDrop(payload, scale, {
+                clear: clearDropHighlights, target: dropTargetAt, highlight: highlightDrop,
+                transfer: (sources, destination) => void transfer(sources, destination, false),
+            });
+            stopTracking();
+        });
         await listen('open-settings', () => void showSettings());
         await ipc('configure_menu', { english: language === 'en' });
     }
@@ -1230,7 +1343,7 @@ async function start() {
         await getCurrentWindow().onCloseRequested(async (e) => {
             e.preventDefault();
             await poll();
-            if (tasks.some(t => !terminal(t.status))) {
+            if (exporting || tasks.some(t => !terminal(t.status))) {
                 if (await confirm(tr("关闭smb X？"), tr("未完成的传输将中断，任务不会在下次启动时恢复。关闭前建议取消任务并等待清理完成。")))
                     await getCurrentWindow().destroy();
             }

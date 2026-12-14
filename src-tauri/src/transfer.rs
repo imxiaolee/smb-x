@@ -8,27 +8,39 @@ use tokio::sync::{mpsc, Notify};
 pub struct Progress {
     pub id: String, pub name: String, pub source: Location, pub destination: Location,
     pub moving: bool, pub status: String, pub done: u64, pub total: u64,
-    pub speed: f64, pub error: Option<String>, pub conflict: Option<String>, pub skipped: usize,
+    pub speed: f64, pub error: Option<String>, pub conflict: Option<String>, pub skipped: usize, pub can_replace: bool, pub target_name: Option<String>,
 }
 pub struct Task {
     pub progress: Mutex<Progress>, pub cancel: AtomicBool,
+    pub batch: Arc<Mutex<Option<String>>>,
     pub decision: Mutex<Option<String>>, pub notify: Notify,
 }
 impl Task {
     pub fn new(source: Location, destination: Location, name: String, moving: bool) -> Arc<Self> {
-        Arc::new(Self { progress: Mutex::new(Progress { id: uuid::Uuid::new_v4().to_string(), name, source, destination, moving, status: "queued".into(), done: 0, total: 0, speed: 0.0, error: None, conflict: None, skipped: 0 }), cancel: AtomicBool::new(false), decision: Mutex::new(None), notify: Notify::new() })
+        Self::in_batch(source, destination, name, moving, Default::default())
+    }
+    pub fn in_batch(source: Location, destination: Location, name: String, moving: bool, batch: Arc<Mutex<Option<String>>>) -> Arc<Self> {
+        Arc::new(Self { batch, progress: Mutex::new(Progress { id: uuid::Uuid::new_v4().to_string(), name, source, destination, moving, status: "queued".into(), done: 0, total: 0, speed: 0.0, error: None, conflict: None, skipped: 0, can_replace: false, target_name: None }), cancel: AtomicBool::new(false), decision: Mutex::new(None), notify: Notify::new() })
     }
     pub fn check(&self) -> Result<()> { if self.cancel.load(Ordering::Relaxed) { Err("已取消".into()) } else { Ok(()) } }
     fn status(&self, status: &str) { let mut p = self.progress.lock().unwrap(); p.status = status.into(); p.speed = 0.0; }
-    async fn conflict(&self, path: &str) -> Result<bool> {
+    async fn conflict(&self, path: &str, can_replace: bool) -> Result<String> {
+        if let Some(choice) = self.batch.lock().unwrap().as_deref() {
+            if matches!(choice, "skip" | "rename") || (choice == "replace" && can_replace) { return Ok(choice.to_owned()); }
+        }
         *self.decision.lock().unwrap() = None;
-        { let mut p = self.progress.lock().unwrap(); p.status = "conflict".into(); p.conflict = Some(path.into()); p.speed = 0.0; }
+        { let mut p = self.progress.lock().unwrap(); p.status = "conflict".into(); p.can_replace = can_replace; p.conflict = Some(path.into()); p.speed = 0.0; }
         loop {
             self.check()?;
             let decision = self.decision.lock().unwrap().take();
             if let Some(d) = decision {
                 { let mut p = self.progress.lock().unwrap(); p.status = "running".into(); p.conflict = None; }
-                return match d.as_str() { "replace" => Ok(true), "skip" => Ok(false), _ => Err("已取消".into()) };
+                let action = d.trim_end_matches("_all");
+                if !matches!(action, "rename" | "skip") && !(can_replace && action == "replace") {
+                    return Err("当前状态不支持此操作".into());
+                }
+                if d.ends_with("_all") { *self.batch.lock().unwrap() = Some(action.into()); }
+                return Ok(action.into());
             }
             self.notify.notified().await;
         }
@@ -53,8 +65,8 @@ async fn run(state: &AppState, task: &Task) -> Result<()> {
     let mut dst = state.provider(&p.destination).await?;
     let root = src.stat(&p.source.path).await?.ok_or("源文件不存在")?;
     if root.is_link { return Err("第一版不复制符号链接，请选择实际文件".into()); }
-    let target = p.destination.child(&root.name)?;
-    validate_target(state, &p.source, &p.destination, &root.name).await?;
+    let target = p.destination.child(&p.name)?;
+    validate_target(state, &p.source, &p.destination, &p.name).await?;
     let target_dir = dst.stat(&p.destination.path).await?.ok_or("目标目录不存在")?;
     if !target_dir.is_dir || target_dir.is_link { return Err("目标必须是实际目录".into()); }
     let mut stack = vec![Planned { source: p.source.clone(), destination: target, entry: root }];
@@ -71,27 +83,46 @@ async fn run(state: &AppState, task: &Task) -> Result<()> {
         if plan.len() + stack.len() > 200_000 { return Err("单个任务超过 20 万项，请分批传输".into()); }
     }
     { let mut p = task.progress.lock().unwrap(); p.total = total; p.status = "running".into(); }
-    let mut dirs = Vec::new(); let mut skip_prefixes: Vec<Location> = Vec::new();
-    for item in plan {
+    let mut dirs = Vec::new();
+    // The scan is depth first. Resolve each child's actual target through its
+    // parent, including renamed folders and skipped subtrees.
+    let mut parents = std::collections::HashMap::<String, Location>::new();
+    for mut item in plan {
         task.check()?;
-        if skip_prefixes.iter().any(|l| beneath(l, &item.destination)) { task.progress.lock().unwrap().skipped += 1; continue; }
-        let existing = dst.stat(&item.destination.path).await?;
-        if existing.as_ref().is_some_and(|e| e.is_link) { return Err("目标包含符号链接，已停止".into()); }
-        if item.entry.is_dir {
-            if let Some(e) = existing {
-                if !e.is_dir {
-                    if !task.conflict(&format!("{}（文件与目录类型冲突，仅支持跳过或取消）", item.destination.path)).await? { skip_prefixes.push(item.destination); task.progress.lock().unwrap().skipped += 1; continue; }
-                    return Err("不能用目录替换文件，请重命名后重试".into());
-                }
-            } else { dst.mkdir(&item.destination.path).await?; }
-            dirs.push(item.source); continue;
+        let is_root = item.source == p.source;
+        if !is_root {
+            let parent = item.source.path.rsplit_once(['/', '\\']).ok_or("源文件不存在")?.0;
+            let Some(dir) = parents.get(parent) else {
+                task.progress.lock().unwrap().skipped += 1;
+                continue;
+            };
+            item.destination = dir.child(&item.entry.name)?;
         }
-        let replace = if let Some(e) = &existing {
-            let yes = task.conflict(&item.destination.path).await?;
-            if !yes { task.progress.lock().unwrap().skipped += 1; continue; }
-            if e.is_dir { return Err("不能用文件替换目录，请重命名后重试".into()); }
-            true
-        } else { false };
+        let mut existing = dst.stat(&item.destination.path).await?;
+        if existing.as_ref().is_some_and(|e| e.is_link) { return Err("目标包含符号链接，已停止".into()); }
+        if let Some(e) = &existing {
+            if !(e.is_dir && item.entry.is_dir) {
+                match task.conflict(&item.destination.path, !e.is_dir && !item.entry.is_dir).await?.as_str() {
+                    "skip" => { task.progress.lock().unwrap().skipped += 1; continue; }
+                    "rename" => {
+                        item.destination = unique_target(dst.as_mut(), &item.destination, item.entry.is_dir, task).await?;
+                        if is_root {
+                            task.progress.lock().unwrap().target_name = item.destination.path.rsplit(['/', '\\']).next().map(str::to_owned);
+                        }
+                        existing = None;
+                    }
+                    "replace" => {}
+                    _ => return Err("当前状态不支持此操作".into()),
+                }
+            }
+        }
+        if item.entry.is_dir {
+            if existing.is_none() { dst.mkdir(&item.destination.path).await?; }
+            parents.insert(item.source.path.clone(), item.destination);
+            dirs.push(item.source);
+            continue;
+        }
+        let replace = existing.is_some();
         copy_file(src.as_mut(), dst.as_mut(), &item, existing, replace, task).await?;
         if p.moving {
             // A moved file is removed only after commit and a source-change check.
@@ -104,6 +135,18 @@ async fn run(state: &AppState, task: &Task) -> Result<()> {
         for dir in dirs.into_iter().rev() { task.check()?; src.delete(&dir.path, true).await?; }
     }
     Ok(())
+}
+async fn unique_target(dst: &mut dyn FileSystemProvider, original: &Location, dir: bool, task: &Task) -> Result<Location> {
+    let start = original.path.rfind(['/', '\\']).map_or(0, |i| i + 1);
+    let (base, name) = original.path.split_at(start);
+    let dot = name.rfind('.').filter(|&i| !dir && i > 0).unwrap_or(name.len());
+    let (stem, extension) = name.split_at(dot);
+    for i in 1..=10000 {
+        task.check()?;
+        let candidate = Location { connection: original.connection.clone(), path: format!("{base}{stem} ({i}){extension}") };
+        if dst.stat(&candidate.path).await?.is_none() { return Ok(candidate); }
+    }
+    Err("找不到可用的文件名".into())
 }
 fn beneath(parent: &Location, child: &Location) -> bool {
     let a = parent.path.replace('\\', "/").trim_end_matches('/').to_lowercase();
@@ -193,7 +236,7 @@ mod tests {
     #[tokio::test] async fn cancel_wakes_conflict() {
         let loc = Location { connection: None, path: "/x".into() };
         let task = Task::new(loc.clone(), loc, "x".into(), false);
-        let t = task.clone(); let wait = tokio::spawn(async move { t.conflict("x").await });
+        let t = task.clone(); let wait = tokio::spawn(async move { t.conflict("x", true).await });
         tokio::task::yield_now().await;
         task.cancel.store(true, Ordering::Relaxed); task.notify.notify_one();
         assert!(wait.await.unwrap().is_err());
@@ -206,6 +249,69 @@ mod tests {
         fn state(root: &std::path::Path) -> AppState {
             let (queue, _) = mpsc::unbounded_channel();
             AppState { settings: Default::default(), passwords: Default::default(), sessions: Default::default(), tasks: Default::default(), queue, config_path: root.join("settings.json") }
+        }
+        async fn answer(task: &Task, expected_replace: bool, action: &str) {
+            loop {
+                let p = task.progress.lock().unwrap().clone();
+                if p.status == "conflict" {
+                    assert_eq!(p.can_replace, expected_replace);
+                    *task.decision.lock().unwrap() = Some(action.to_owned());
+                    task.notify.notify_one();
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+        #[tokio::test]
+        async fn rename_directory_preserves_subtree_and_existing_file() {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let dest = root.join("dest");
+            std::fs::create_dir_all(root.join("a.b/nested")).unwrap();
+            std::fs::write(root.join("a.b/nested/file"), b"ok").unwrap();
+            std::fs::create_dir_all(dest.join("a.b (1)")).unwrap();
+            std::fs::write(dest.join("a.b"), b"original").unwrap();
+            let task = Task::new(location(&root.join("a.b")), location(&dest), "a.b".into(), false);
+            *task.batch.lock().unwrap() = Some("replace".into());
+            let state = state(root);
+            let test = async { tokio::join!(run(&state, &task), answer(&task, false, "rename")) };
+            tokio::time::timeout(std::time::Duration::from_secs(10), test).await.unwrap().0.unwrap();
+            assert_eq!(std::fs::read(dest.join("a.b")).unwrap(), b"original");
+            assert_eq!(std::fs::read(dest.join("a.b (2)/nested/file")).unwrap(), b"ok");
+        }
+        #[tokio::test]
+        async fn conflict_actions_are_scoped_to_one_batch() {
+            for choice in ["skip_all", "replace_all", "rename", "rename_all"] {
+                let tmp = tempfile::tempdir().unwrap();
+                let root = tmp.path();
+                let dest = root.join("dest");
+                std::fs::create_dir(&dest).unwrap();
+                let state = state(root);
+                let task = Task::new(location(&root.join("a.txt")), location(&dest), "a.txt".into(), false);
+                let second = Task::in_batch(location(&root.join("b.txt")), location(&dest), "b.txt".into(), false, task.batch.clone());
+                for name in ["a.txt","b.txt"] {
+                    std::fs::write(root.join(name), b"new").unwrap();
+                    std::fs::write(dest.join(name), b"old").unwrap();
+                }
+                let test = async { tokio::join!(run(&state, &task), answer(&task, true, choice)) };
+                tokio::time::timeout(std::time::Duration::from_secs(10), test).await.unwrap().0.unwrap();
+                if choice.starts_with("rename") {
+                    assert_eq!(std::fs::read(dest.join("a (1).txt")).unwrap(), b"new");
+                    assert_eq!(std::fs::read(dest.join("a.txt")).unwrap(), b"old");
+                    if choice == "rename_all" {
+                        tokio::time::timeout(std::time::Duration::from_secs(10), run(&state, &second)).await.unwrap().unwrap();
+                        assert_eq!(std::fs::read(dest.join("b (1).txt")).unwrap(), b"new");
+                        assert_eq!(std::fs::read(dest.join("b.txt")).unwrap(), b"old");
+                    } else {
+                        assert!(second.batch.lock().unwrap().is_none());
+                    }
+                } else {
+                    tokio::time::timeout(std::time::Duration::from_secs(10), run(&state, &second)).await.unwrap().unwrap();
+                    assert_eq!(std::fs::read(dest.join("b.txt")).unwrap(), if choice == "skip_all" { b"old" } else { b"new" });
+                }
+                let next = Task::new(location(&root.join("b.txt")), location(&dest), "b.txt".into(), false);
+                assert!(next.batch.lock().unwrap().is_none());
+            }
         }
         #[tokio::test] async fn copies_multiple_chunks_empty_files_and_empty_directories() {
             let temp = tempfile::tempdir().unwrap(); let root = temp.path();

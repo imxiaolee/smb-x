@@ -26,6 +26,10 @@ Click the search icon beside either pane's address bar, or press `Cmd/Ctrl + F`,
 
 Drag files or folders from Finder / File Explorer into the local or NAS pane. Drop them on an empty part of the list to copy them into the current folder, or onto a folder row to copy them into that subfolder. You can drop several files and folders at once. The originals stay in place, and filename conflicts appear in the transfer queue for confirmation. Drops aren't accepted while the folder is loading, while a dialog is open, or when the target is a symbolic link.
 
+Drag selected SMB items out of the window onto Finder, File Explorer, or the desktop to copy them. Remote originals are preserved. On Windows, Explorer handles progress and conflicts. Keep SMB X running until copying finishes. For relative paths of 260 UTF-16 units or longer, or to use the built-in queue, right-click **Download to…**. Downloaded files stay closed.
+
+While dragging between panes, hover over a folder for about 700 ms to enter it or move near the top or bottom to scroll. Choose **Keep both** to automatically rename the incoming item. Check **Apply to remaining conflicts in this batch** to repeat Skip, Keep both, or Replace for the rest of the batch. A file cannot replace a folder or vice versa. Use the folder icon on a completed task to open its destination.
+
 ## Download
 
 Get the latest version for your system from [GitHub Releases](https://github.com/imxiaolee/smb-x/releases/latest).

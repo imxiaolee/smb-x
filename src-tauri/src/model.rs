@@ -33,7 +33,7 @@ pub fn normalize_server_label(label: &str) -> Result<String> {
     }
     Ok(label.to_owned())
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Entry { pub name: String, pub is_dir: bool, pub size: u64, pub modified: Option<u64>, pub is_link: bool }
 #[derive(Clone, Serialize, Deserialize)]

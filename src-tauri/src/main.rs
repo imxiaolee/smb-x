@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod model;
+mod native;
 mod provider;
 mod state;
 mod transfer;
@@ -178,6 +179,13 @@ async fn delete(locations: Vec<Location>, confirmed: bool, state: State<'_, Arc<
     } Ok(())
 }
 #[tauri::command]
+async fn open_folder(location: Location) -> Result<()> {
+    if location.connection.is_some() || !Path::new(&location.path).is_absolute() || !tokio::fs::metadata(&location.path).await.map_err(err)?.is_dir() {
+        return Err("目标目录不存在".into());
+    }
+    open_local(location).await
+}
+#[tauri::command]
 async fn open_local(location: Location) -> Result<()> {
     if location.connection.is_some() || !Path::new(&location.path).is_absolute() { return Err("只能打开本地绝对路径".into()); }
     tokio::task::spawn_blocking(move || open::that(&location.path).map_err(err)).await.map_err(err)?
@@ -236,9 +244,10 @@ fn enqueue(sources: Vec<Location>, destination: Location, moving: bool, state: S
     let mut tasks = state.tasks.lock().unwrap();
     if tasks.iter().filter(|t| !terminal(&t.progress.lock().unwrap().status)).count() + sources.len() > 1000 { return Err("队列已满，请等待任务完成".into()); }
     for source in &sources { guard_mutation(source)?; }
+    let batch = Arc::new(std::sync::Mutex::new(None));
     for source in sources {
         let name = source.path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or("文件").to_owned();
-        let task = Task::new(source, destination.clone(), name, moving);
+        let task = Task::in_batch(source, destination.clone(), name, moving, batch.clone());
         tasks.push(task.clone()); state.queue.send(task).map_err(err)?;
     } Ok(())
 }
@@ -246,14 +255,18 @@ fn enqueue(sources: Vec<Location>, destination: Location, moving: bool, state: S
 fn tasks(state: State<'_, Arc<AppState>>) -> Vec<Progress> { state.tasks.lock().unwrap().iter().map(|t| t.progress.lock().unwrap().clone()).collect() }
 #[tauri::command]
 fn task_action(id: String, action: String, state: State<'_, Arc<AppState>>) -> Result<()> {
-    let tasks = state.tasks.lock().unwrap(); let task = tasks.iter().find(|t| t.progress.lock().unwrap().id == id).ok_or("任务不存在")?;
+    let mut tasks = state.tasks.lock().unwrap();
+    let task = tasks.iter_mut().find(|t| t.progress.lock().unwrap().id == id).ok_or("任务不存在")?;
     let mut p = task.progress.lock().unwrap();
     match action.as_str() {
         "cancel" if !terminal(&p.status) => { task.cancel.store(true, Ordering::Relaxed); if p.status == "queued" { p.status = "cancelling".into(); } task.notify.notify_one(); },
-        "replace" | "skip" if p.status == "conflict" => { *task.decision.lock().unwrap() = Some(action); task.notify.notify_one(); },
+        "replace" | "replace_all" | "skip" | "skip_all" | "rename" | "rename_all" if p.status == "conflict" && (p.can_replace || !action.starts_with("replace")) => { *task.decision.lock().unwrap() = Some(action); task.notify.notify_one(); },
         "retry" if matches!(p.status.as_str(), "failed" | "cancelled") => {
-            task.cancel.store(false, Ordering::Relaxed); p.status = "queued".into(); p.done = 0; p.total = 0; p.error = None; p.conflict = None; p.skipped = 0;
-            state.queue.send(task.clone()).map_err(err)?;
+            // A retry must not inherit or clear decisions for still-queued siblings.
+            let retry = Task::new(p.source.clone(), p.destination.clone(), p.name.clone(), p.moving);
+            drop(p);
+            state.queue.send(retry.clone()).map_err(err)?;
+            *task = retry;
         },
         _ => return Err("当前状态不支持此操作".into()),
     } Ok(())
@@ -276,6 +289,6 @@ fn main() {
         app.manage(state.clone()); tauri::async_runtime::spawn(transfer::worker(state, rx)); Ok(())
     }).on_menu_event(|app, event| {
         if event.id().as_ref() == "settings" { let _ = app.emit("open-settings", ()); }
-    }).invoke_handler(tauri::generate_handler![configure_menu, initial, list, list_shares, connect, update_server, forget_server, rename_server, favorite, mkdir, rename, delete, open_local, reveal_local, copy_local_to_clipboard, enqueue, tasks, task_action, clear_finished])
+    }).invoke_handler(tauri::generate_handler![native::pick_folder, native::drag_remote, configure_menu, initial, list, list_shares, connect, update_server, forget_server, rename_server, favorite, mkdir, rename, delete, open_folder, open_local, reveal_local, copy_local_to_clipboard, enqueue, tasks, task_action, clear_finished])
     .run(tauri::generate_context!()).expect("无法启动smb X");
 }
